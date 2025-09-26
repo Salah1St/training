@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "app.name" . }}
+  namespace: {{ include "app.namespace" . }} 
+  labels:
+    {{ include "app.labels" . | nindent 4}}
+      
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{ include "app.selectorLabels" . | nindent 6}}
+  template:
+    metadata:
+      labels:
+        {{ include "app.selectorLabels" . | nindent 8}} 
+    spec:
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecrets.name }} 
+      containers:
+        - name: {{ include "app.name" . }}
+          image: "{{ required "Image repository missing!" .Values.image.repository }}:{{ required "Image tag missing!" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: {{ .Values.service.protocol }}
+          env:
+            - name: "VAULT_TOKEN"
+              valueFrom:
+                secretKeyRef:
+                  name: "kube-secret"
+                  key: "VAULT_TOKEN"
+            - name: "env"
+              value: "{{ .Values.environment }}"
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}

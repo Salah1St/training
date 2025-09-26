@@ -1,0 +1,80 @@
+# Application Settings
+replicaCount: 1
+environment: "sit"
+
+image:
+  name: ""
+  repository: ""
+  pullPolicy: IfNotPresent
+  pullSecret: harbor-secret
+
+imagePullSecrets:
+  name: harbor-secret
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: false
+
+podAnnotations: {}
+
+podSecurityContext: {}
+securityContext: {}
+
+service:
+  type: "ClusterIP"
+  protocol: TCP
+  # 443 https
+  port: 80
+  targetPort: 8080
+
+ingress:
+  enabled: false
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 1
+  targetCPUUtilizationPercentage: 80
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# =============================
+# ISTIO SETTINGS
+# =============================
+
+istio:
+  enabled: true
+  createGateway: false # ✅ Don't recreate the gateway — reuse frontend's
+
+  gateway:
+    name: auctlive-gateway
+    namespace: istio-system
+    port: 80
+    protocol: HTTP
+    hosts:
+      - "auctlivedev.auct.co.th" # ✅ Shared host
+
+  virtualService:
+    enabled: true
+    name: auctlive-be-virtualservice # ✅ Must be unique per service
+    gateways:
+      - istio-system/auctlive-gateway
+    hosts:
+      - "auctlivedev.auct.co.th" # ✅ Same host, shared gateway
+    matchPrefix: /api # ✅ This tells Istio: route /api → backend
+    rewrite: / # Optional — depends on backend routing
+    route:
+      destinationHost: "virtualService" # ✅ Dynamic service name
+      destinationPort: 8180 # 🔧 Your backend service port

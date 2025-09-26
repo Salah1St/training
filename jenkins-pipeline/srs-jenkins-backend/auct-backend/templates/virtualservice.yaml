@@ -1,0 +1,27 @@
+{{- if .Values.istio.virtualService.enabled }}
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: {{ include "app.virtualservice" .  }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  gateways:
+    {{- range .Values.istio.virtualService.gateways }}
+    - {{ . }}
+    {{- end }}
+  hosts:
+    {{- range .Values.istio.virtualService.hosts }}
+    - {{ . }}
+    {{- end }}
+  http:
+    - match:
+        - uri:
+            prefix: {{ include "app.serviceurl" .  }}
+      rewrite:
+        uri: {{ .Values.istio.virtualService.rewrite | quote }}
+      route:
+        - destination:
+            host: {{ include "app.servicename" .  }}
+            port:
+              number: {{ .Values.service.port }}
+{{- end }}

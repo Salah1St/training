@@ -1,0 +1,4 @@
+env: uat
+ingress:
+  enabled: true
+  host: auct-uat.example.com

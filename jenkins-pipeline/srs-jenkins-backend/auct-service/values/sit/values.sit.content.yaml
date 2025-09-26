@@ -1,0 +1,14 @@
+replicaCount: 1
+service:
+  name: "content"
+  port: 8184
+resources:
+  limits:
+    cpu: "500m"
+    memory: "512Mi"
+
+istio:
+  virtualService:
+    route:
+      destinationHost: "auct-backend-auctlive-content"
+      destinationPort: 8184 # 🔧 Your backend service port

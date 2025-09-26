@@ -1,0 +1,241 @@
+/* groovylint-disable LineLength, NestedBlockDepth */
+def projectID = 0
+
+properties([
+    parameters([
+        activeChoiceHtml(
+            choiceType: 'ET_FORMATTED_HTML',
+            name: 'environment',
+            omitValueField: false,
+            description: 'Select environments to deploy(optional).',
+            referencedParameters: '',
+            script: groovyScript(
+                fallbackScript: [
+                    classpath: [],
+                    oldScript: '',
+                    sandbox: false,
+                    script: 'return "<div>Failed to get parameters</div>"'
+                ],
+                script: [
+                    classpath: [],
+                    oldScript: '',
+                    sandbox: true,
+                    script: """
+                        def environments = ["dev","sit"]
+                        def html = '''
+                        <div class="container">
+                        '''
+                        for (environment in environments) {
+                            html += '''
+                            <div class="row align-items-center p-1">
+                            <div class="col-auto form-check">
+                                <input name="value" alt="'''+environment+'''" json="'''+environment+'''" class="form-check-input" type="checkbox" id="flexCheckDefault'''+environment+'''" value="'''+ environment + '''">
+                                <label class="form-check-label" for="flexCheckDefault'''+environment+'''">'''+ environment + '''</label>
+                            </div>
+                            </div>
+                            '''
+                        }
+                        html += '''</div>'''
+                        return html
+                    """
+                ]
+            )
+        ),
+
+        choice(name: 'ENV', choices: ['sit', 'uat'], description: 'Select the Environtment to build and deploy'),
+        choice(name: 'MODULE', choices: ['auctioncore-service', 'auth-service', 'content-service'], description: 'Select the module to build and deploy'),
+        booleanParam(name: 'IgnoreScan', defaultValue: false, description: 'Skip scan failure and deploy anyway'),
+        booleanParam(name: 'TriggerCD', defaultValue: false, description: 'Trigger deploy job')
+    ])
+])
+
+pipeline {
+    agent any
+    environment {
+        HARBOR_HOST = 'harbor-npd.auct.local'
+        PROJECT_NAME = 'auct-npd'
+        HARBOR_CREDENTIAL = 'harbor-jenkin'
+        CRITICAL_CRITERIA = 20
+        HIGH_CRITERIA = 10
+        BRANCH_NAME = "${params.ENV}"
+        GIT_CREDENTIAL = 'azure-pat'
+        MODULE = "${params.MODULE.replace('-service', '')}"
+        IMAGE_NAME = "auctlive-backend-${params.MODULE.replace('-service', '')}-api"
+    }
+
+    stages {
+        stage('Clone Source Code') {
+            steps {
+                dir('source') {
+                    checkout([$class: 'GitSCM',
+                        branches: [[name: "*/${BRANCH_NAME}"]],
+                        userRemoteConfigs: [[
+                        url: 'https://sirisoftgroup@dev.azure.com/sirisoftgroup/AUCT%20Revamp%20Auctlive%20Application/_git/auction-backend',
+                        credentialsId: "${GIT_CREDENTIAL}"
+                        ]]
+                    ])
+                    script {
+                        env.IMAGE_TAG = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                        echo "🔖 Using 7-char commit ID as tag: ${env.IMAGE_TAG}"
+                    }
+                }
+            }
+        }
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    def dockerfile = "${MODULE}.Dockerfile"
+
+                    dir('source') {
+                        sh """
+                        docker build --no-cache -t ${HARBOR_HOST}/${PROJECT_NAME}/${IMAGE_NAME}:${env.IMAGE_TAG} -f ${dockerfile} .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Push images') {
+            steps {
+                script {
+                    echo "Start sh docker push ${HARBOR_HOST}/${PROJECT_NAME}/${IMAGE_NAME}:${env.IMAGE_TAG} \n on host https://${HARBOR_HOST}"
+                    withDockerRegistry(credentialsId: "${HARBOR_CREDENTIAL}", url: "https://${HARBOR_HOST}") {
+                        sh "docker push ${HARBOR_HOST}/${PROJECT_NAME}/${IMAGE_NAME}:${env.IMAGE_TAG}"
+                    }
+                }
+            }
+        }
+
+        stage('Image scan') {
+            steps {
+                script {
+                    echo "Start vulnerability scanning for ${IMAGE_NAME}"
+
+                    withCredentials([usernameColonPassword(credentialsId: "${HARBOR_CREDENTIAL}", variable: 'harborauth')]) {
+                        def auth = harborauth.bytes.encodeBase64().toString()
+                        def scanStatus = 'Running'
+                        def resultObj
+
+                        while (scanStatus == 'Running') {
+                            sleep(5)
+                            def resultResponse = sh(script: """curl -X 'GET' \
+                                'https://${HARBOR_HOST}/api/v2.0/projects/${PROJECT_NAME}/repositories/${IMAGE_NAME}/artifacts/${IMAGE_TAG}?with_scan_overview=true' \
+                                -H 'accept: application/json' \
+                                -H 'Authorization: Basic ${auth}' \
+                                -H 'X-Accept-Vulnerabilities: application/vnd.security.vulnerability.report; version=1.1' -k """, returnStdout: true)
+                            resultObj = readJSON text: resultResponse
+                            scanStatus = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['scan_status']
+                        }
+
+                        if (scanStatus == 'Success') {
+                            echo "Scan for ${IMAGE_NAME} completed successfully"
+                            def critical = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['Critical']
+                            def high = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['High']
+
+                            def url = "https://${HARBOR_HOST}/harbor/projects/${resultObj.project_id}/repositories/${IMAGE_NAME}/artifacts-tab/artifacts/${IMAGE_TAG}"
+                            sh "echo 'Scan result: ${url}' >> harbor.txt"
+
+                            if (critical > env.CRITICAL_CRITERIA.toInteger() || high > env.HIGH_CRITERIA.toInteger()) {
+                                echo "Scan failed for ${IMAGE_NAME}: ${critical} Critical, ${high} High"
+                                if (params.IgnoreScan) {
+                                    echo 'IgnoreScan = true; continue despite scan failures'
+                                }
+                                else {
+                                    error 'Vulnerability threshold exceeded'
+                                }
+                            }
+                            else {
+                                echo "Vulnerabilities acceptable: ${critical} Critical, ${high} High"
+                            }
+                        }
+                        else {
+                            error "Scan failed with status: ${scanStatus}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Trigger auctlive-backend-cd') {
+            steps {
+                script {
+                        echo 'Trigger auctlive-backend-cd'
+                        build job: 'auctlive-backend-cd',
+                            parameters: [
+                                booleanParam(name: 'IgnoreScan', value: params.IgnoreScan),
+                                string(name: 'TagID', value: "${env.IMAGE_TAG}"),
+                                string(name: 'MODULE', value: params.MODULE),
+                                string(name: 'ENV', value: params.ENV)
+                            ],
+                        propagate: true,
+                        wait: false
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "Archiving vulnerability report for ${MODULE}"
+
+                def module = params.MODULE // e.g. "auth", "auctioncore", "content"
+
+                withCredentials([usernameColonPassword(credentialsId: "${HARBOR_CREDENTIAL}", variable: 'harborauth')]) {
+                    def auth = harborauth.bytes.encodeBase64().toString()
+
+                    // Start CVE export
+                    def scanRequest = sh(script: """curl -X 'POST' \
+          "https://${HARBOR_HOST}/api/v2.0/export/cve" \
+          -H 'accept: application/json' \
+          -H 'Content-Type: application/json' \
+          -H 'X-Scan-Data-Type: application/vnd.security.vulnerability.report; version=1.1' \
+          -H 'Authorization: Basic ${auth}' -k \
+          -d '{
+            "projects": [
+              ${projectID}
+            ],
+            "labels": [],
+            "repositories": "${IMAGE_NAME}",
+            "tags": "${env.IMAGE_TAG}",
+            "cveIds": ""
+          }'""", returnStdout: true)
+
+                    def scanRequestObj = readJSON text: scanRequest
+
+                    if (scanRequestObj.containsKey('id')) {
+                        def execID = scanRequestObj.id
+                        def status = 'Running'
+
+                        while (status == 'Running') {
+                            sleep(5)
+                            def statusRequest = sh(script: """curl -X 'GET' \
+                                'https://${HARBOR_HOST}/api/v2.0/export/cve/execution/${execID}' \
+                                -H 'accept: application/json' \
+                                -H 'Authorization: Basic ${auth}' -k""", returnStdout: true)
+                            def requestObj = readJSON text: statusRequest
+                            status = requestObj.status
+                        }
+
+                        if (status == 'Success') {
+                            // Download the report
+                            sh """curl --output ${module}-backend-trivy-report.csv -X 'GET' \
+                                 'https://${HARBOR_HOST}/api/v2.0/export/cve/download/${execID}' \
+                                 -H 'accept: text/csv' \
+                                 -H 'Authorization: Basic ${auth}' -k"""
+
+                            // Archive the report as Jenkins artifact
+                            archiveArtifacts allowEmptyArchive: true, artifacts: "${module}-backend-trivy-report.csv"
+                        } else {
+                            echo "Failed to export CVE report for ${module} backend: ${status}"
+                        }
+                    }
+                }
+                sh 'docker builder prune -f'
+                archiveArtifacts allowEmptyArchive: true, artifacts: 'harbor.txt'
+                deleteDir()
+                cleanWs()
+            }
+        }
+    }
+}

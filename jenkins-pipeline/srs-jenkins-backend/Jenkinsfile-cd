@@ -1,0 +1,170 @@
+/* groovylint-disable LineLength, NestedBlockDepth */
+properties([
+    parameters([
+        booleanParam(name: 'IgnoreScan', defaultValue: false, description: 'Skip scan failure and deploy anyway'),
+        string(
+            name: 'TagID',
+            defaultValue: '',
+            description: 'Specify image tag ID (e.g. commit hash). Leave empty to use latest commit.'
+        ),
+        choice(name: 'MODULE', choices: ['auctioncore-service', 'auth-service', 'content-service'], description: 'Select the module to build and deploy'),
+        choice(name: 'ENV', choices: ['sit'], description: 'Select the environments to build and deploy'),
+
+    ])
+])
+
+pipeline {
+    agent any
+    environment {
+        HARBOR_HOST = 'harbor-npd.auct.local'
+        VAULT_HOST = 'https://vault-npd.auct.local:8200'
+        PROJECT_NAME = 'auct-npd'
+        HARBOR_CREDENTIAL = 'harbor-jenkin'
+        VAULT_CREDENTIAL = 'vault-jenkins'
+        CRITICAL_CRITERIA = 20
+        HIGH_CRITERIA = 10
+        KUBE_CREDENTIAL = 'kubeconfig-jenkins'
+        KUBE_SERVER = 'https://10.148.0.10:6443'
+        KUBE_CLUSTER = 'kubernetes'
+        SIT_URL = ''
+        UAT_URL = ''
+        PREPRD_URL = ''
+        EMAIL_LIST = ''
+        MODULE = "${params.MODULE.replace('-service', '')}"
+        IMAGE_NAME = "auctlive-backend-${params.MODULE.replace('-service', '')}-api"
+    }
+
+    stages {
+        stage('Get Image Scan result') {
+            steps {
+                script {
+                    def imageTag = params.TagID?.trim()
+                    if (!imageTag) {
+                        imageTag = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    }
+
+                    withCredentials([usernameColonPassword(credentialsId: "${HARBOR_CREDENTIAL}", variable: 'harborauth')]) {
+                        def auth = harborauth.bytes.encodeBase64().toString()
+                        def scanStatus = 'In Progress'
+                        def resultObj
+
+                        while (scanStatus == 'In Progress') {
+                            sleep(5)
+                            def resultResponse = sh(script: """
+                                curl -X GET \\
+                                https://${HARBOR_HOST}/api/v2.0/projects/${PROJECT_NAME}/repositories/${IMAGE_NAME}/artifacts/${imageTag}?with_scan_overview=true \\
+                                -H 'accept: application/json' \\
+                                -H 'Authorization: Basic ${auth}' \\
+                                -H 'X-Accept-Vulnerabilities: application/vnd.security.vulnerability.report; version=1.1' -k
+                            """, returnStdout: true)
+
+                            resultObj = readJSON text: resultResponse
+                            scanStatus = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['scan_status']
+                        }
+
+                        if (scanStatus == 'Success') {
+                            def critical = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['Critical']
+                            def high = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['High']
+
+                            if (critical > env.CRITICAL_CRITERIA.toInteger() || high > env.HIGH_CRITERIA.toInteger()) {
+                                echo "Scan failed with ${critical} critical and ${high} high vulnerabilities."
+                                if (!params.IgnoreScan) {
+                                    error 'Vulnerability threshold exceeded'
+                                } else {
+                                    echo 'IgnoreScan=true, continuing...'
+                                }
+                            } else {
+                                echo "Scan passed with ${critical} critical and ${high} high vulnerabilities."
+                            }
+                         } else {
+                            error "Scan did not complete successfully. Status: ${scanStatus}"
+                        }
+                    }
+                }
+            }
+        }
+        stage('Add Vault token to kube secret'){
+           steps {
+               script {
+                   def targetNamespace = "auct-${params.ENV}"
+                   try {
+                       withCredentials([usernamePassword(credentialsId: "${VAULT_CREDENTIAL}", usernameVariable: 'USERNAME', passwordVariable: 'PASSWORD')]) {
+                           def vaultToken = sh(
+                               script: """
+                                   curl -sk \\
+                                     --request POST \\
+                                     --data '{ "password": "${PASSWORD}" }' \\
+                                     ${env.VAULT_HOST}/v1/auth/userpass/login/${USERNAME} \\
+                                     | jq -r '.auth.client_token'
+                               """,
+                               returnStdout: true
+                           ).trim()
+
+                           withCredentials([file(credentialsId: 'kubeconfig-jenkins', variable: 'KUBECONFIG')]) {
+                               sh(
+                                   script: """
+                                       kubectl create secret generic kube-secret \\
+                                         --from-literal=VAULT_TOKEN=${vaultToken} \\
+                                         --namespace=${targetNamespace} \\
+                                         --dry-run=client -o yaml | kubectl apply -f -
+                                   """,
+                                   returnStdout: false
+                               )
+
+                           }
+                       }
+                   } catch (Exception ex) {
+                       echo 'Add Vault token to kube secret failed.'
+                       error "${ex}"
+                   }
+               }
+           }
+        }
+        stage('Deploying on SIT') {
+            steps {
+                script {
+                        echo 'Starting deploy service auctlive-backend'
+                        try {
+                            withCredentials([file(credentialsId: 'kubeconfig-jenkins', variable: 'KUBECONFIG')]) {
+                                def environment = params.ENV
+                                def targetNamespace = "auct-${params.ENV}"
+                                def imageTag = params.TagID?.trim()
+                                if (!imageTag) {
+                                    imageTag = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                                }
+                                def defaultConfigFile  = 'auct-jenkins-backend/auct-backend/values.yaml'
+                                def sharedConfigFile  = "auct-jenkins-backend/auct-backend/values/${environment}/config.yaml"
+                                def serviceValuesFile = "auct-jenkins-backend/auct-backend/values/${environment}/values.${environment}.${MODULE}.yaml"
+                                def result = sh(
+                                    script: """
+                                        helm upgrade --install --atomic --cleanup-on-fail auctlive-${MODULE} ./auct-jenkins-backend/auct-backend/ \\
+                                        --set image.repository=${HARBOR_HOST}/${PROJECT_NAME}/${IMAGE_NAME} \\
+                                        --set image.tag=${imageTag} \\
+                                        --set nameOverride=auctlive-backend-auct-${MODULE} \\
+                                        --values ${defaultConfigFile} \\
+                                        --values ${sharedConfigFile} \\
+                                        --values ${serviceValuesFile} \\
+                                        --namespace ${targetNamespace}
+                                    """,
+                                    returnStdout: true
+                                ).trim()
+
+                                echo "${result}"
+                            }
+                        }
+                        catch (Exception ex) {
+                            echo 'Service auctlive-backend deployment fail.'
+                            error "${ex}"
+                        }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            deleteDir()
+            cleanWs()
+        }
+    }
+}

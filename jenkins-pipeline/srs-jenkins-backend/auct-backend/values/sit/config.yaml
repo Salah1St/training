@@ -1,0 +1,7 @@
+environment: sit
+app:
+  appName: "AuctionCore Service"
+  domain: "core"
+env:
+  - name: env
+    value: sit

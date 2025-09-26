@@ -1,0 +1,193 @@
+/* groovylint-disable LineLength, NestedBlockDepth */
+properties([
+    parameters([
+        booleanParam(name: 'IgnoreScan', defaultValue: false, description: 'Skip scan failure and deploy anyway'),
+        string(
+            name: 'TagID',
+            defaultValue: '',
+            description: 'Specify image tag ID (e.g. commit hash). Leave empty to use latest commit.'
+        )
+    ])
+])
+
+pipeline {
+    agent any
+    environment {
+        HARBOR_HOST = 'harbor-npd.auct.local'
+        PROJECT_NAME = 'auct-npd'
+        HARBOR_CREDENTIAL = 'harbor-jenkin'
+        CRITICAL_CRITERIA = 20
+        HIGH_CRITERIA = 10
+        KUBE_CREDENTIAL = "kubeconfig-jenkins"
+        KUBE_SERVER = "https://10.148.0.10:6443"
+        KUBE_CLUSTER = "kubernetes"
+        SIT_URL = ""
+        UAT_URL = ""
+        PREPRD_URL = ""
+        EMAIL_LIST = ""
+    }
+    stages {
+        stage('Get Image Scan result') {
+            steps {
+                script {
+                    withCredentials([usernameColonPassword(credentialsId: "${HARBOR_CREDENTIAL}", variable: 'harborauth')]) {
+                        def auth = harborauth.bytes.encodeBase64().toString()
+                        def scanStatus = 'In Progress'
+                        def resultObj
+                        while(scanStatus == 'In Progress') {
+                            sleep(5)
+                            def resultResponse = sh (script: """curl -X 'GET' \
+                                'https://${HARBOR_HOST}/api/v2.0/projects/${PROJECT_NAME}/repositories/auctlive-frontend/artifacts/af8d498?page=1&page_size=10&with_tag=true&with_label=false&with_scan_overview=true&with_sbom_overview=false&with_accessory=false&with_signature=false&with_immutable_status=false' \
+                                -H 'accept: application/json' \
+                                -H 'Authorization: Basic ${auth}' \
+                                -H 'X-Accept-Vulnerabilities: application/vnd.security.vulnerability.report; version=1.1' -k""", returnStdout: true)
+                            resultObj = readJSON text: resultResponse
+                            echo "${resultObj}"
+                            scanStatus = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['scan_status']
+                        }
+                        if (scanStatus == 'Success') {
+                            if (resultObj) {
+                                projectID = resultObj.project_id
+                                def critical = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['Critical']
+                                def high = resultObj['scan_overview']['application/vnd.security.vulnerability.report; version=1.1']['summary']['summary']['High']
+
+                                if (critical > env.CRITICAL_CRITERIA.toInteger() || high > env.HIGH_CRITERIA.toInteger()) {
+                                    echo "Module auctlive-frontend did not pass vulnerability scanning criteria with ${critical} critical and ${high} high."
+                                    if (params.IgnoreScan) {
+                                        echo 'Skip scan was checked. Therefore, auctlive-frontend will be deploy.'
+                                    } else {
+                                        error 'Module auctlive-frontend did not pass vulnerability'
+                                    }
+                                }
+                                else {
+                                    echo 'Vulnerability scan completed for selected services completed successfully'
+                                }
+                            }
+                        }
+                        else {
+                            error "Vulnerability scan for auctlive-frontend failed with error: ${scanStatus}"
+                        }
+                    }
+                    echo 'Checking for vulnerability scan result completed'
+                }
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                script {
+                    stage("Deploying on SIT") {
+                        echo "Starting deploy service auctlive-frontend"
+                        try {
+                            withCredentials([file(credentialsId: 'kubeconfig-jenkins', variable: 'KUBECONFIG')]) {
+                                def imageName = "${HARBOR_HOST}/${PROJECT_NAME}/auctlive-frontend"
+                                def imageTag = params.TagID?.trim()
+                                if (!imageTag) {
+                                    imageTag = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                                }
+                                def result = sh (
+                                    script: """
+                                        helm upgrade --install --atomic --cleanup-on-fail auctlive-frontend auct-frontend/ \\
+                                        --set image.repository=${imageName} \\
+                                        --set image.tag=${imageTag} \\
+                                        --values auct-frontend/values.yaml \\
+                                        --namespace auct-sit
+                                    """,
+                                    returnStdout: true
+                                ).trim()
+
+                                echo "${result}"
+                            }
+                        }
+                        catch (Exception ex) {
+                            echo "Service auctlive-frontend deployment fail."
+                            error "${ex}"
+                        }
+                    }
+                }
+            }
+        }
+
+
+        // stage('Owasp scan') {  
+        //     when {
+        //         expression {
+        //             return ZapScan == 'ZAP,'
+        //         }
+        //     }
+        //     steps {
+        //         script {
+        //             def jobs = [:]
+        //             currentEnv.each {
+        //                 e -> 
+        //                 jobs[e.name] = {
+        //                     stage ("Start ZAP scan for ${e.name}.") {
+        //                         if (e.status == "Success") {
+        //                             def url
+        //                             switch (e.name) {
+        //                                 case "dev" : url = "${DEV_URL}"; break;
+        //                                 case "sit" : url = "${SIT_URL}"; break;
+        //                                 case "uat" : url = "${UAT_URL}"; break;
+        //                                 case "preprd" : url = "${PREPRD_URL}"; break;
+        //                             }
+        //                             def scanrs = sh(script: """docker run --rm -u root -v ${env.WORKSPACE}:/zap/wrk -t zaproxy/zap-stable zap-full-scan.py -t ${url} -r zap-${e.name}-frontend-report.html -j -z ls""", returnStatus: true )
+        //                             if (scanrs != 0 ) {
+        //                                 e.status = "fail"
+        //                                 e.zap = "Fail"
+        //                                 echo "Owasp scan fail"
+        //                                 deployList.each { s ->
+        //                             try{
+        //                                 withKubeConfig(caCertificate: '', clusterName: "${KUBE_CLUSTER}", contextName: '', credentialsId: "${KUBE_CREDENTIAL}", namespace: '', serverUrl: "${KUBE_SERVER}") {
+        //                                     echo "Rolling back ${s.service}-frontend"
+        //                                     def result = sh (
+        //                                         script: """helm rollback ${s.service}-frontend --namespace ktam-${e.name}""",
+        //                                         returnStdout: true
+        //                                     )
+        //                                     echo "${result}"
+        //                                     if (result.contains("success")) {
+        //                                         echo "Service ${s.service} rolling back successful."
+        //                                         sh "kubectl rollout restart deployment/ktam-regmf-${s.service}-frontend -n ktam-${e.name}"
+        //                                         if (s.service != "main") {
+        //                                             sh "kubectl rollout restart deployment/ktam-regmf-main-frontend -n ktam-${e.name}"
+        //                                         }
+        //                                     }
+        //                                 }
+        //                             }
+        //                             catch (Exception ex) {
+        //                                 echo "Service ${s.service}-frontend rolling back fail."
+        //                             }
+        //                         }
+        //                             }
+        //                             else {
+        //                                 e.status = "Success"
+        //                                 e.zap = "Success"
+        //                                 echo "Owasp scan success"
+        //                             }
+        //                             archiveArtifacts allowEmptyArchive: true, artifacts: "zap-${e.name}-frontend-report.html"
+        //                         }
+        //                         else {
+        //                             echo "Environment ${e.name} has failed the previous stage, skip scanning."
+        //                         }
+        //                     }
+        //                 }
+        //             }
+        //             parallel jobs
+        //         }
+        //     }
+        // }
+    }
+
+    post {
+        always {
+            // echo "Sending an email."
+            // emailext (
+            //     subject: '''${project.name} deploy on ${envList.collect { it.name }.join(", ")} ${(currentBuild.result).toLowerCase()}''',
+            //     body: '${script, template="email-html.template", params=[environmentList: currentDeploy]}',
+            //     attachmentsPattern: "zap-*-frontend-report.html",
+            //     to: "${env.EMAIL_LIST}"
+            // )
+            deleteDir()
+            cleanWs()
+        }
+    }
+}

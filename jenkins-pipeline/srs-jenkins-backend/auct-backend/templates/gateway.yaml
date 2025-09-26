@@ -1,0 +1,74 @@
+{{- if .Values.istio.createGateway }}
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: auctlive-gateway
+  namespace: istio-system
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "auctlivedev.auct.co.th"
+{{- end }}
+
+# {{- if .Values.istio.createGateway }}
+# apiVersion: networking.istio.io/v1beta1
+# kind: Gateway
+# metadata:
+#   name: {{ .Values.istio.gateway.name }}
+#   namespace: {{ .Values.istio.gateway.namespace }} 
+# spec:
+#   selector:
+#     istio: ingressgateway
+#   servers:
+#     - port:
+#         number: {{ .Values.istio.gateway.port }}
+#         name: http
+#         protocol: {{ .Values.istio.gateway.protocol }}
+#       hosts:
+#         {{- range .Values.istio.gateway.hosts }}
+#         - {{ . }}
+#         {{- end }}
+# {{- end }}
+
+# for http
+# apiVersion: networking.istio.io/v1beta1
+# kind: Gateway
+# metadata:
+#   name: auctlive-gateway
+#   namespace: istio-system
+# spec:
+#   selector:
+#     istio: ingressgateway
+#   servers:
+#     - port:
+#         number: 80
+#         name: http
+#         protocol: HTTP
+#       hosts:
+#         - "auctlivedev.auct.co.th"
+
+# for https
+# apiVersion: networking.istio.io/v1beta1
+# kind: Gateway
+# metadata:
+#   name: auctlive-gateway
+#   namespace: istio-system
+# spec:
+#   selector:
+#     istio: ingressgateway
+#   servers:
+#     - port:
+#         number: 443
+#         name: https
+#         protocol: HTTPS
+#       tls:
+#         mode: SIMPLE
+#         credentialName: auctlive-certificate   # 👈 This uses your secret
+#       hosts:
+#         - "auctlivedev.auct.co.th"

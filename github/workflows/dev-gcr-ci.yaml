@@ -1,0 +1,68 @@
+name: dev-ci
+
+on:
+  push:
+    branches: [develop]
+
+env:
+  SERVICE_NAME: 'srs-cicd-sevices-api-dev'
+  GOOGLE_PROJECT_ID: ${{ secrets.GOOGLE_PROJECT_ID_DEV }}
+  GOOGLE_DEPLOYMENT_SA: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_DEV }}
+  GOOGLE_SERVICE_SA: 'cloudrun@${{ secrets.GOOGLE_PROJECT_ID_DEV }}.iam.gserviceaccount.com'
+
+jobs:
+  ci-dev:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@v3
+        with:
+          go-version: '~1.22.0'
+
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Fetch & Download modules
+        run: go mod tidy && go mod vendor
+
+      - name: Build binary package
+        run: CGO_ENABLED=0 GOOS=linux go build -v -o server ./cmd/server/
+
+      - id: 'auth'
+        uses: 'google-github-actions/auth@v2'
+        with:
+          credentials_json: '${{ env.GOOGLE_DEPLOYMENT_SA }}'
+
+      - name: Install Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v0.6.0
+
+      - name: Manage Artifact Registry Repository (folder)
+        run: |
+          gcloud config set project ${{ env.GOOGLE_PROJECT_ID }} --no-user-output-enabled --quiet
+          if gcloud artifacts repositories list --location=asia-southeast1 --format='value(REPOSITORY)' | grep -wx ${{ env.SERVICE_NAME }}; then
+            echo "The ${{ env.SERVICE_NAME }} repository already exists."
+          else
+            echo "The ${{ env.SERVICE_NAME }} repository DOES NOT exists."
+            echo "Createing..."
+            gcloud artifacts repositories create ${{ env.SERVICE_NAME }} --location=asia-southeast1 --repository-format=docker
+          fi
+
+      - name: Build and publish image
+        uses: RafikFarhad/push-to-gcr-github-action@v4
+        with:
+          gcloud_service_key: ${{ env.GOOGLE_DEPLOYMENT_SA }}
+          registry: asia-southeast1-docker.pkg.dev
+          project_id: ${{ env.GOOGLE_PROJECT_ID }}
+          image_name: ${{ env.SERVICE_NAME }}/dev
+          image_tag: ${{ github.sha }}
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy ${{ env.SERVICE_NAME }} \
+          --region=asia-southeast1 \
+          --env-vars-file=configs/dev.json \
+          --service-account=${{ env.GOOGLE_SERVICE_SA }} \
+          --image asia-southeast1-docker.pkg.dev/${{ env.GOOGLE_PROJECT_ID }}/${{ env.SERVICE_NAME }}/dev:${{ github.sha }} \
+          --project ${{ env.GOOGLE_PROJECT_ID }} \
+          --vpc-connector cloud-run-vpc \
+          --vpc-egress=all-traffic

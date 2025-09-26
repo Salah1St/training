@@ -1,0 +1,74 @@
+# Application Settings
+replicaCount: 1
+
+image:
+  repository: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: harbor-secret
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: false
+
+podAnnotations: {}
+
+podSecurityContext: {}
+securityContext: {}
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+
+resources:
+  limits:
+    cpu: 30m
+    memory: 512Mi
+  requests:
+    cpu: 20m
+    memory: 256Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 1
+  targetCPUUtilizationPercentage: 80
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# =============================
+# ISTIO SETTINGS
+# =============================
+
+istio:
+  enabled: true
+  createGateway: true
+
+  gateway:
+    name: auctlive-gateway
+    namespace: istio-system
+    port: 80
+    protocol: HTTP
+    hosts:
+      - "auctlivedev.auct.co.th"
+
+  virtualService:
+    enabled: true
+    name: auctlive-virtualservice
+    gateways:
+      - istio-system/auctlive-gateway
+    hosts:
+      - "auctlivedev.auct.co.th"
+    matchPrefix: /
+    rewrite: /
+    route:
+      destinationHost: auctlive-frontend-auct-frontend
+      destinationPort: 80
